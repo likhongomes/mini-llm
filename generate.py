@@ -8,7 +8,7 @@ from transformer import GPT
 device = get_device()
 
 checkpoint = torch.load(
-    "checkpoints/best_model.pt",
+    "checkpoints/best_model_v2.pt",
     map_location="cpu",
     weights_only=True
 )
