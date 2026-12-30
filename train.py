@@ -16,7 +16,7 @@ from config import (
     seed
 )
 
-from tokenizer import Tokenizer
+from tokenizers import Tokenizer
 from transformer import GPT
 
 
@@ -29,42 +29,35 @@ print(f"Training device: {device}")
 # Load dataset
 # Load processed dataset
 
-DATA_DIR = Path("data/processed")
+DATA_DIR = Path("data/processed_v4")
 
-with open(
-    DATA_DIR / "tokenizer.json",
-    "r",
-    encoding="utf-8"
-) as file:
-
-    characters = json.load(file)
-
-
-tokenizer = Tokenizer(characters)
-
-config = GPTConfig(
-    vocab_size=tokenizer.vocab_size
+tokenizer = Tokenizer.from_file(
+    str(DATA_DIR / "tokenizer.json")
 )
 
+config = GPTConfig(
+    vocab_size=tokenizer.get_vocab_size()
+)
 
-# Memory-map training data
 train_data = np.memmap(
     DATA_DIR / "train.bin",
     dtype=np.uint16,
     mode="r"
 )
 
-# Memory-map validation data
 val_data = np.memmap(
     DATA_DIR / "validation.bin",
     dtype=np.uint16,
     mode="r"
 )
 
-
 print(f"Training tokens: {len(train_data):,}")
 print(f"Validation tokens: {len(val_data):,}")
-print(f"Vocabulary size: {tokenizer.vocab_size}")
+
+print(
+    f"Vocabulary size: "
+    f"{tokenizer.get_vocab_size():,}"
+)
 
 
 def get_batch(split_name, generator=None):
@@ -260,7 +253,8 @@ for step in range(1, max_iters + 1):
                 "scheduler_state_dict": scheduler.state_dict(),
 
                 "config": asdict(config),
-                "characters": tokenizer.characters,
+                "tokenizer": tokenizer.to_str(),
+                "tokenizer_type": "byte-level-bpe",
                 "step": step,
                 "val_loss": best_val_loss
             }
@@ -268,7 +262,7 @@ for step in range(1, max_iters + 1):
             # NEW: Save as V2 to preserve your original model
             torch.save(
                 checkpoint,
-                checkpoint_dir / "best_model_v2.pt"
+                checkpoint_dir / "best_model_v4.pt"
             )
 
             print("Saved new best model")
