@@ -1,24 +1,37 @@
 import math
+import time
+
 from pathlib import Path
 from dataclasses import asdict
-import json
+from datetime import timedelta
+
 import numpy as np
 import torch
+
+from tokenizers import Tokenizer
+from model import GPT
 
 from config import (
     GPTConfig,
     get_device,
     batch_size,
+    epochs,
+    seed,
     learning_rate,
-    max_iters,
+    min_learning_rate,
+    warmup_steps,
+    weight_decay,
     eval_interval,
     eval_iters,
-    seed
+    checkpoint_interval,
+    resume,
+    max_grad_norm
 )
 
-from tokenizers import Tokenizer
-from transformer import GPT
 
+# ==========================================
+# Initialization
+# ==========================================
 
 torch.manual_seed(seed)
 
@@ -26,10 +39,24 @@ device = get_device()
 
 print(f"Training device: {device}")
 
-# Load dataset
-# Load processed dataset
 
 DATA_DIR = Path("data/processed_v4")
+
+CHECKPOINT_DIR = Path("checkpoints/v5")
+
+CHECKPOINT_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+LATEST_CHECKPOINT = CHECKPOINT_DIR / "latest.pt"
+
+BEST_CHECKPOINT = CHECKPOINT_DIR / "best_model_v5.pt"
+
+
+# ==========================================
+# Load tokenizer
+# ==========================================
 
 tokenizer = Tokenizer.from_file(
     str(DATA_DIR / "tokenizer.json")
@@ -38,6 +65,11 @@ tokenizer = Tokenizer.from_file(
 config = GPTConfig(
     vocab_size=tokenizer.get_vocab_size()
 )
+
+
+# ==========================================
+# Load memory-mapped datasets
+# ==========================================
 
 train_data = np.memmap(
     DATA_DIR / "train.bin",
@@ -51,33 +83,94 @@ val_data = np.memmap(
     mode="r"
 )
 
+
 print(f"Training tokens: {len(train_data):,}")
+
 print(f"Validation tokens: {len(val_data):,}")
 
-print(
-    f"Vocabulary size: "
-    f"{tokenizer.get_vocab_size():,}"
+print(f"Vocabulary size: {config.vocab_size:,}")
+
+
+if min(len(train_data), len(val_data)) <= config.block_size:
+    raise ValueError("Dataset is too small")
+
+
+# ==========================================
+# Calculate training steps
+# ==========================================
+
+tokens_per_step = batch_size * config.block_size
+
+num_blocks = (
+    len(train_data) - 1
+) // config.block_size
+
+remaining_tokens = (
+    len(train_data) - 1
+) % config.block_size
+
+full_block_steps = math.ceil(
+    num_blocks / batch_size
 )
 
+# Include the final partial sequence, if present
+steps_per_epoch = full_block_steps + int(
+    remaining_tokens > 0
+)
 
-def get_batch(split_name, generator=None):
+max_iters = steps_per_epoch * epochs
 
-    dataset = (
-        train_data
-        if split_name == "train"
-        else val_data
+
+print(f"Batch size: {batch_size}")
+
+print(f"Context window: {config.block_size}")
+
+print(f"Tokens per full step: {tokens_per_step:,}")
+
+print(f"Total complete blocks: {num_blocks:,}")
+
+print(f"Steps per epoch: {steps_per_epoch:,}")
+
+print(f"Total epochs: {epochs}")
+
+print(f"Total training steps: {max_iters:,}")
+
+
+if max_iters <= warmup_steps:
+    raise ValueError(
+        "Total training steps must exceed warmup steps"
     )
 
-    indices = torch.randint(
-        0,
-        len(dataset) - config.block_size,
-        (batch_size,),
+
+# ==========================================
+# Generate shuffled indices for each epoch
+# ==========================================
+
+def get_epoch_indices(epoch):
+
+    generator = torch.Generator()
+
+    generator.manual_seed(seed + epoch)
+
+    return torch.randperm(
+        num_blocks,
         generator=generator
     )
 
+
+# ==========================================
+# Get training batch
+# ==========================================
+
+def get_train_batch(indices):
+
+    offsets = indices.numpy() * config.block_size
+
     batch = np.stack([
-        dataset[i:i + config.block_size + 1]
-        for i in indices.tolist()
+        train_data[
+            offset:offset + config.block_size + 1
+        ]
+        for offset in offsets
     ])
 
     batch = torch.from_numpy(
@@ -89,19 +182,86 @@ def get_batch(split_name, generator=None):
 
     return x.to(device), y.to(device)
 
-def get_validation_batches():
 
-    generator = torch.Generator()
-    generator.manual_seed(42)
+# ==========================================
+# Get final partial training sequence
+# ==========================================
 
-    for _ in range(eval_iters):
+def get_remaining_batch():
 
-        yield get_batch(
-            "val",
-            generator=generator
-        )
+    offset = num_blocks * config.block_size
 
+    batch = torch.from_numpy(
+        train_data[offset:].astype(np.int64)
+    ).unsqueeze(0)
+
+    x = batch[:, :-1]
+    y = batch[:, 1:]
+
+    return x.to(device), y.to(device)
+
+
+# ==========================================
+# Evaluate training and validation loss
+# ==========================================
+
+@torch.no_grad()
+def estimate_loss():
+
+    model.eval()
+
+    results = {}
+
+    for split, dataset in [
+        ("train", train_data),
+        ("val", val_data)
+    ]:
+
+        generator = torch.Generator()
+
+        generator.manual_seed(seed)
+
+        losses = []
+
+        for _ in range(eval_iters):
+
+            indices = torch.randint(
+                0,
+                len(dataset) - config.block_size,
+                (batch_size,),
+                generator=generator
+            )
+
+            batch = np.stack([
+                dataset[
+                    i:i + config.block_size + 1
+                ]
+                for i in indices.tolist()
+            ])
+
+            batch = torch.from_numpy(
+                batch.astype(np.int64)
+            )
+
+            x = batch[:, :-1].to(device)
+
+            y = batch[:, 1:].to(device)
+
+            _, loss = model(x, y)
+
+            losses.append(loss.item())
+
+        results[split] = sum(losses) / len(losses)
+
+    model.train()
+
+    return results
+
+
+# ==========================================
 # Initialize model
+# ==========================================
+
 model = GPT(config).to(device)
 
 parameters = sum(
@@ -112,15 +272,20 @@ parameters = sum(
 print(f"Model parameters: {parameters:,}")
 
 
+# ==========================================
 # Initialize optimizer
+# ==========================================
+
 optimizer = torch.optim.AdamW(
     model.parameters(),
     lr=learning_rate,
-    weight_decay=0.01
+    weight_decay=weight_decay
 )
 
 
-warmup_steps = 250
+# ==========================================
+# Learning rate scheduler
+# ==========================================
 
 warmup = torch.optim.lr_scheduler.LinearLR(
     optimizer,
@@ -132,7 +297,7 @@ warmup = torch.optim.lr_scheduler.LinearLR(
 cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
     optimizer,
     T_max=max_iters - warmup_steps,
-    eta_min=3e-5
+    eta_min=min_learning_rate
 )
 
 scheduler = torch.optim.lr_scheduler.SequentialLR(
@@ -141,153 +306,405 @@ scheduler = torch.optim.lr_scheduler.SequentialLR(
     milestones=[warmup_steps]
 )
 
-# Evaluate training and validation loss
-@torch.no_grad()
-def estimate_loss():
-    model.eval()
 
-    results = {}
+# ==========================================
+# Training configuration for resume checks
+# ==========================================
 
-    # Evaluate training loss
-    train_losses = []
-
-    for _ in range(eval_iters):
-        x, y = get_batch("train")
-
-        _, loss = model(x, y)
-
-        train_losses.append(loss.item())
-
-    results["train"] = sum(train_losses) / len(train_losses)
-
-    # Evaluate validation loss using fixed batches
-    val_losses = []
-
-    for x, y in get_validation_batches():
-
-        _, loss = model(x, y)
-
-        val_losses.append(loss.item())
-
-    results["val"] = sum(val_losses) / len(val_losses)
-
-    model.train()
-
-    return results
+run_config = {
+    "epochs": epochs,
+    "batch_size": batch_size,
+    "seed": seed,
+    "learning_rate": learning_rate,
+    "min_learning_rate": min_learning_rate,
+    "warmup_steps": warmup_steps,
+    "weight_decay": weight_decay,
+    "max_grad_norm": max_grad_norm,
+    "max_iters": max_iters,
+    "training_tokens": len(train_data),
+    "validation_tokens": len(val_data)
+}
 
 
-checkpoint_dir = Path("checkpoints")
-checkpoint_dir.mkdir(exist_ok=True)
+# ==========================================
+# Save checkpoint
+# ==========================================
 
-# Early stopping configuration
-patience = 5
-min_delta = 0.005
+def save_checkpoint(
+    path,
+    step,
+    best_val_loss,
+    latest_val_loss
+):
 
-best_val_loss = float("inf")
-reference_loss = float("inf")
+    checkpoint = {
+        "step": step,
 
-counter = 0
+        "model_state_dict": model.state_dict(),
 
+        "optimizer_state_dict": optimizer.state_dict(),
 
-# Training loop
-# Training loop
-for step in range(1, max_iters + 1):
+        "scheduler_state_dict": scheduler.state_dict(),
 
-    # Get training batch
-    x, y = get_batch("train")
+        "config": asdict(config),
 
-    # Forward propagation
-    logits, loss = model(x, y)
+        "run_config": run_config,
 
-    # Clear previous gradients
-    optimizer.zero_grad(set_to_none=True)
+        "tokenizer": tokenizer.to_str(),
 
-    # Backpropagation
-    loss.backward()
+        "tokenizer_type": "byte-level-bpe",
 
-    # Prevent exploding gradients
-    torch.nn.utils.clip_grad_norm_(
-        model.parameters(),
-        max_norm=1.0
-    )
+        "val_loss": latest_val_loss,
 
-    # NEW: Record learning rate used for this step
-    current_lr = optimizer.param_groups[0]["lr"]
+        "best_val_loss": best_val_loss,
 
-    # Update model weights
-    optimizer.step()
+        "max_iters": max_iters,
 
-    # NEW: Update learning rate for next step
-    scheduler.step()
+        "rng_state": torch.get_rng_state()
+    }
 
-    # Evaluate model
-    if (
-        step == 1
-        or step % eval_interval == 0
-        or step == max_iters
-    ):
+    if device == "mps":
 
-        losses = estimate_loss()
-
-        val_loss = losses["val"]
-        perplexity = math.exp(val_loss)
-
-        print(
-            f"Step {step:5d} | "
-            f"Train loss: {losses['train']:.4f} | "
-            f"Val loss: {val_loss:.4f} | "
-            f"Perplexity: {perplexity:.2f} | "
-            f"LR: {current_lr:.8f}"
+        checkpoint["mps_rng_state"] = (
+            torch.mps.get_rng_state()
         )
 
-        # Save best model
-        if val_loss < best_val_loss:
+    elif device == "cuda":
 
-            best_val_loss = val_loss
+        checkpoint["cuda_rng_state"] = (
+            torch.cuda.get_rng_state()
+        )
 
-            checkpoint = {
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
+    # Atomic checkpoint replacement
+    temporary_path = path.with_suffix(".tmp")
 
-                # NEW: Save scheduler state
-                "scheduler_state_dict": scheduler.state_dict(),
+    torch.save(
+        checkpoint,
+        temporary_path
+    )
 
-                "config": asdict(config),
-                "tokenizer": tokenizer.to_str(),
-                "tokenizer_type": "byte-level-bpe",
-                "step": step,
-                "val_loss": best_val_loss
-            }
+    temporary_path.replace(path)
 
-            # NEW: Save as V2 to preserve your original model
-            torch.save(
-                checkpoint,
-                checkpoint_dir / "best_model_v4.pt"
-            )
 
-            print("Saved new best model")
+# ==========================================
+# Resume previous training
+# ==========================================
 
-        # NEW: Early stopping logic
-        if val_loss < reference_loss - min_delta:
+start_step = 0
 
-            reference_loss = val_loss
-            counter = 0
+best_val_loss = float("inf")
+
+latest_val_loss = float("inf")
+
+
+if resume and LATEST_CHECKPOINT.exists():
+
+    print("\nLoading previous checkpoint...")
+
+    checkpoint = torch.load(
+        LATEST_CHECKPOINT,
+        map_location="cpu",
+        weights_only=True
+    )
+
+    if (
+        checkpoint["run_config"] != run_config
+        or checkpoint["config"] != asdict(config)
+        or checkpoint["tokenizer"] != tokenizer.to_str()
+    ):
+
+        raise ValueError(
+            "Checkpoint configuration does not match "
+            "the current training configuration."
+        )
+
+    model.load_state_dict(
+        checkpoint["model_state_dict"]
+    )
+
+    optimizer.load_state_dict(
+        checkpoint["optimizer_state_dict"]
+    )
+
+    scheduler.load_state_dict(
+        checkpoint["scheduler_state_dict"]
+    )
+
+    start_step = checkpoint["step"]
+
+    best_val_loss = checkpoint["best_val_loss"]
+
+    latest_val_loss = checkpoint["val_loss"]
+
+    torch.set_rng_state(
+        checkpoint["rng_state"]
+    )
+
+    if (
+        device == "mps"
+        and "mps_rng_state" in checkpoint
+    ):
+
+        torch.mps.set_rng_state(
+            checkpoint["mps_rng_state"]
+        )
+
+    elif (
+        device == "cuda"
+        and "cuda_rng_state" in checkpoint
+    ):
+
+        torch.cuda.set_rng_state(
+            checkpoint["cuda_rng_state"]
+        )
+
+    del checkpoint
+
+    print(f"Resuming from step: {start_step:,}")
+
+    print(f"Best validation loss: {best_val_loss:.4f}")
+
+else:
+
+    print("\nStarting V5 training from scratch.")
+
+
+# ==========================================
+# Training loop
+# ==========================================
+
+start_time = time.perf_counter()
+
+step = start_step
+
+session_tokens = 0
+
+model.train()
+
+
+for epoch in range(
+    start_step // steps_per_epoch,
+    epochs
+):
+
+    print(f"\nEpoch {epoch + 1}/{epochs}")
+
+    shuffled_indices = get_epoch_indices(epoch)
+
+    first_batch = (
+        start_step % steps_per_epoch
+        if epoch == start_step // steps_per_epoch
+        else 0
+    )
+
+    for batch_idx in range(
+        first_batch,
+        steps_per_epoch
+    ):
+
+        # ----------------------------------
+        # Load training batch
+        # ----------------------------------
+
+        if batch_idx < full_block_steps:
+
+            start = batch_idx * batch_size
+
+            end = start + batch_size
+
+            indices = shuffled_indices[start:end]
+
+            x, y = get_train_batch(indices)
 
         else:
 
-            counter += 1
+            x, y = get_remaining_batch()
 
-            print(
-                f"Early stopping counter: "
-                f"{counter}/{patience}"
+        # ----------------------------------
+        # Forward propagation
+        # ----------------------------------
+
+        optimizer.zero_grad(set_to_none=True)
+
+        _, loss = model(x, y)
+
+        # ----------------------------------
+        # Backpropagation
+        # ----------------------------------
+
+        loss.backward()
+
+        # ----------------------------------
+        # Gradient clipping
+        # ----------------------------------
+
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            max_norm=max_grad_norm,
+            error_if_nonfinite=True
+        )
+
+        # ----------------------------------
+        # Update model weights
+        # ----------------------------------
+
+        current_lr = optimizer.param_groups[0]["lr"]
+
+        optimizer.step()
+
+        scheduler.step()
+
+        step += 1
+
+        session_tokens += y.numel()
+
+        # ----------------------------------
+        # Evaluation
+        # ----------------------------------
+
+        if (
+            step == 1
+            or step % eval_interval == 0
+            or step == max_iters
+            or step % steps_per_epoch == 0
+        ):
+
+            losses = estimate_loss()
+
+            train_loss = losses["train"]
+
+            latest_val_loss = losses["val"]
+
+            perplexity = math.exp(
+                latest_val_loss
             )
 
-        if counter >= patience:
+            # ----------------------------------
+            # Performance monitoring
+            # ----------------------------------
 
-            print(f"Early stopping at step {step}")
-            break
+            elapsed = (
+                time.perf_counter() - start_time
+            )
+
+            completed_steps = step - start_step
+
+            steps_per_second = (
+                completed_steps / elapsed
+            )
+
+            tokens_per_second = (
+                session_tokens / elapsed
+            )
+
+            remaining_steps = max_iters - step
+
+            eta_seconds = (
+                remaining_steps / steps_per_second
+            )
+
+            eta = timedelta(
+                seconds=int(eta_seconds)
+            )
+
+            progress = (
+                step / max_iters
+            ) * 100
+
+            epoch_progress = (
+                (batch_idx + 1) / steps_per_epoch
+            ) * 100
+
+            print(
+                f"\nEpoch: {epoch + 1}/{epochs} | "
+                f"Step: {step:,}/{max_iters:,}"
+            )
+
+            print(
+                f"Progress: {progress:.2f}% | "
+                f"Epoch progress: {epoch_progress:.2f}%"
+            )
+
+            print(
+                f"Train loss: {train_loss:.4f} | "
+                f"Val loss: {latest_val_loss:.4f} | "
+                f"Perplexity: {perplexity:.2f}"
+            )
+
+            print(
+                f"LR: {current_lr:.8f} | "
+                f"Tokens/s: {tokens_per_second:,.0f} | "
+                f"ETA: {eta}"
+            )
+
+            # ----------------------------------
+            # Save best model
+            # ----------------------------------
+
+            if latest_val_loss < best_val_loss:
+
+                best_val_loss = latest_val_loss
+
+                save_checkpoint(
+                    BEST_CHECKPOINT,
+                    step,
+                    best_val_loss,
+                    latest_val_loss
+                )
+
+                print("Saved new best model")
+
+            # ----------------------------------
+            # Save latest resumable checkpoint
+            # ----------------------------------
+
+            save_checkpoint(
+                LATEST_CHECKPOINT,
+                step,
+                best_val_loss,
+                latest_val_loss
+            )
+
+        # ----------------------------------
+        # Save periodic checkpoint
+        # ----------------------------------
+
+        if step % checkpoint_interval == 0:
+
+            save_checkpoint(
+                CHECKPOINT_DIR / f"step_{step}.pt",
+                step,
+                best_val_loss,
+                latest_val_loss
+            )
+
+            print(
+                f"Saved periodic checkpoint: {step:,}"
+            )
 
 
+# ==========================================
+# Training complete
+# ==========================================
+
+total_time = timedelta(
+    seconds=int(
+        time.perf_counter() - start_time
+    )
+)
+
+print("\n===================================")
 print("Training complete")
+print("===================================")
+
+print(f"Total epochs: {epochs}")
+
+print(f"Total steps: {step:,}")
+
 print(f"Best validation loss: {best_val_loss:.4f}")
+
 print(f"Best perplexity: {math.exp(best_val_loss):.2f}")
+
+print(f"Current session duration: {total_time}")
+
+print(f"Best model saved at: {BEST_CHECKPOINT}")

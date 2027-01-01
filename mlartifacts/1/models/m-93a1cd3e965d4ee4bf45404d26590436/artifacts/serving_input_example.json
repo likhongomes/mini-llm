@@ -1,0 +1,12 @@
+{
+  "dataframe_split": {
+    "columns": [
+      "prompt"
+    ],
+    "data": [
+      [
+        "Once upon a time"
+      ]
+    ]
+  }
+}

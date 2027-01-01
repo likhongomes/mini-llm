@@ -12,17 +12,31 @@ class GPTConfig:
     dropout: float = 0.1
 
 
+# Training configuration
 batch_size = 16
-learning_rate = 3e-4
-max_iters = 5000
+epochs = 1
+seed = 42
 
-eval_interval = 250
+# Learning rate configuration
+learning_rate = 3e-4
+min_learning_rate = 3e-5
+warmup_steps = 2000
+weight_decay = 0.01
+
+# Evaluation configuration
+eval_interval = 1000
 eval_iters = 30
 
-seed = 42
+# Checkpoint configuration
+checkpoint_interval = 5000
+resume = True
+
+# Gradient clipping
+max_grad_norm = 1.0
 
 
 def get_device():
+
     if torch.cuda.is_available():
         return "cuda"
 

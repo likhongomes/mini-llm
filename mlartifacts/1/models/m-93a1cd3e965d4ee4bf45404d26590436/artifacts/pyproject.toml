@@ -1,0 +1,19 @@
+[project]
+name = "mini-llm"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Likhon Leo Gomes", email = "26843871+likhongomes@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mlflow>=1.27.0",
+    "numpy>=2.6.0",
+    "protobuf>=5.29,<6",
+    "pyarrow>=27.0.0",
+    "setuptools==80.9.0",
+    "tokenizers<1.0",
+    "torch>=2.16.0",
+]
+

@@ -1,0 +1,34 @@
+artifact_path: mlflow-artifacts:/1/models/m-7079dacccf6f412f9c0ad551b256ee5e/artifacts
+flavors:
+  python_function:
+    artifacts:
+      checkpoint:
+        path: artifacts/best_model_v4.pt
+        uri: runs:/041cd14bf9e04af9b961a996a1e148fd/checkpoints/best_model_v4.pt
+    cloudpickle_version: 3.1.3
+    code: code
+    env:
+      conda: conda.yaml
+      virtualenv: python_env.yaml
+    loader_module: mlflow.pyfunc.loaders.code_model
+    model_code_path: /Users/likhongomes/Documents/Projects/mini-llm/mlops/model_wrapper.py
+    python_version: 3.12.16
+    streamable: false
+is_signature_from_type_hint: false
+mlflow_version: 3.19.0
+model_id: m-7079dacccf6f412f9c0ad551b256ee5e
+model_size_bytes: 70443144
+model_uuid: m-7079dacccf6f412f9c0ad551b256ee5e
+prompts: null
+run_id: 8dbc4264bd194d708273c51883eb913e
+saved_input_example_info:
+  artifact_path: input_example.json
+  pandas_orient: split
+  serving_input_path: serving_input_example.json
+  type: dataframe
+signature:
+  inputs: '[{"type": "string", "name": "prompt", "required": true}]'
+  outputs: '[{"type": "string", "name": "generated_story", "required": true}]'
+  params: null
+type_hint_from_example: false
+utc_time_created: '2026-12-31 17:02:57.799442'
